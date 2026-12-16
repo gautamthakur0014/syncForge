@@ -15,35 +15,33 @@ A real-time collaborative code playground. Create or join a room, edit code toge
 ## Screenshots
 
 ### Landing page
-
 ![SyncForge landing page](docs/screenshots/landing-hero.png)
 
 ### Live collaboration
-
 Shared rooms with presence, colored remote cursors and a shared terminal.
 
-![Live collaboration with remote cursors and shared terminal](docs/screenshots/live-colab-p1-view.png)
-![Live collaboration with remote cursors and shared terminal](docs/screenshots/live-colab-p2-view.png)
+![Live collaboration with remote cursors and shared terminal](docs/screenshots/live-collaboration.png)
 
 ### Playground
-
 The editor with language and theme selectors, an output console and a stdin panel.
 
- ![Playground showing Hello, World! output](docs/screenshots/playground.png) 
+| Ready to run | After running code |
+| --- | --- |
+| ![Playground before running](docs/screenshots/playground-empty.png) | ![Playground showing Hello, World! output](docs/screenshots/playground-output.png) |
 
 ## Tech Stack
 
-| Layer     | Technology                                                                                                                      |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Client    | React 19, Vite, Tailwind CSS 4, Zustand, Redux Toolkit, React Router 7, Monaco Editor, Yjs, `y-monaco`, Socket.IO client, Axios |
-| Server    | Node.js, Express 5, Socket.IO, Yjs, Dockerode, Mongoose, Winston, Helmet, `express-rate-limit`                                  |
-| Execution | Docker (one container per run)                                                                                                  |
+| Layer | Technology |
+| --- | --- |
+| Client | React 19, Vite, Tailwind CSS 4, Zustand, Redux Toolkit, React Router 7, Monaco Editor, Yjs, `y-monaco`, Socket.IO client, Axios |
+| Server | Node.js, Express 5, Socket.IO, Yjs, Dockerode, Mongoose, Winston, Helmet, `express-rate-limit` |
+| Execution | Docker (one container per run) |
 
 ## Project Structure
 
 ```
 syncForge/
-├── docs/screenshots/            # README images
+├── docs/                        # screenshots + architecture diagrams
 ├── client/                      # React + Vite frontend
 │   └── src/
 │       ├── components/          # Editor, toolbar, console, stdin, room modal
@@ -66,6 +64,128 @@ syncForge/
         └── index.js             # app entry point
 ```
 
+## Architecture
+
+The diagrams below are Mermaid, so GitHub renders them directly. PNG copies live in [`docs/architecture/`](docs/architecture/) with the `.mmd` sources.
+
+### 1. Individual user (no room)
+
+With no room joined, nothing uses WebSockets for collaboration. The editor works on a local Yjs document, and **Run** sends one HTTP request. The result goes back only to the caller.
+
+```mermaid
+flowchart TB
+  subgraph Browser["Browser - single user (no room)"]
+    UI["React UI<br/>Toolbar, Console, StdIn"]
+    Monaco["Monaco Editor<br/>local Yjs doc"]
+  end
+
+  subgraph Server["Node.js + Express 5"]
+    RL["1. Rate limiter<br/>5 req/min per IP"]
+    Ctrl["2. Controller<br/>code max 10KB, stdin max 5KB"]
+    Queue["3. Execution queue<br/>3 concurrent runs"]
+    Svc["4. Execution service<br/>pick image + command"]
+    Runner["5. Code runner<br/>workspace, container, logs"]
+    RL --> Ctrl --> Queue --> Svc --> Runner
+  end
+
+  subgraph Docker["Docker host"]
+    Box["Sandbox container<br/>no network, 256MB, 0.5 CPU<br/>read-only rootfs, 5s timeout"]
+  end
+
+  Monaco --- UI
+  UI -- "POST /api/v1/execute (no roomId)" --> RL
+  Runner -- "create, start, wait, remove<br/>temp workspace mounted at /app" --> Box
+  Box -- "stdout / stderr (1MB cap)" --> Runner
+  Runner -. "result" .-> Ctrl
+  Ctrl -. "JSON response to caller only" .-> UI
+```
+
+![Solo architecture](docs/architecture/solo-architecture.png)
+
+### 2. Collaboration / room
+
+Each room maps to a Socket.IO channel keyed by `roomId`. The server keeps the room's members, Yjs document and editor settings **in memory**. Edits, cursors, stdin and settings are relayed to the other members. A run still goes through HTTP, but with a `roomId`, so the result is stored in the room and broadcast to every member as `outputUpdate`.
+
+```mermaid
+flowchart LR
+  subgraph Clients["Clients (max 4 per room)"]
+    direction TB
+    A["Client A - admin<br/>Monaco + Yjs doc"]
+    B["Client B - member<br/>Monaco + Yjs doc"]
+    C["Client C / D<br/>Monaco + Yjs doc"]
+  end
+
+  subgraph Server["Node.js server"]
+    direction TB
+    IO["Socket.IO<br/>one channel per roomId<br/>join, yjs-update, cursorMove,<br/>sendInput, updateLanguage, leave"]
+    RM[("Room manager - in memory<br/>members, roles, colors<br/>server Yjs doc<br/>language, theme, stdin, output")]
+    API["REST execute pipeline<br/>rate limit, queue, runner"]
+    IO <--> RM
+    API -- "updateOutput" --> RM
+    API -- "outputUpdate" --> IO
+  end
+
+  Docker["Docker sandbox<br/>one container per run"]
+
+  Clients <== "WebSocket: edits, cursors,<br/>stdin, settings, presence" ==> IO
+  Clients -- "HTTP POST /execute + roomId" --> API
+  API --> Docker
+```
+
+![Room architecture](docs/architecture/room-architecture.png)
+
+### 3. Room lifecycle
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Client A (admin)
+  participant S as Server (Socket.IO + Room manager)
+  participant B as Client B
+  participant D as Docker sandbox
+
+  A->>S: joinRoom {roomId, userName, state}
+  S-->>A: roomMembers {members, roomState, ydocState}
+  Note over S: first joiner becomes admin
+  B->>S: joinRoom {roomId, userName}
+  S-->>B: roomMembers {members, roomState, ydocState}
+  S-->>A: userJoined
+
+  loop Editing
+    A->>S: yjs-update (CRDT delta)
+    S->>S: apply to server Y.Doc
+    S-->>B: yjs-update
+    A->>S: cursorMove
+    S-->>B: cursorUpdate {name, color, position}
+  end
+
+  B->>S: sendInput / updateLanguage
+  S-->>A: receiveInput / updatedLanguage
+
+  A->>S: POST /api/v1/execute {roomId, language, code, input}
+  S->>D: run in sandbox (queued)
+  D-->>S: stdout, stderr, exit status
+  S-->>A: HTTP result
+  S-->>A: outputUpdate (room broadcast)
+  S-->>B: outputUpdate (room broadcast)
+
+  B->>S: leaveRoom / disconnect
+  S-->>A: userLeft
+```
+
+![Room sequence](docs/architecture/room-sequence.png)
+
+### Solo vs. room at a glance
+
+| | Solo | Room |
+| --- | --- | --- |
+| Transport | HTTP only | WebSocket (Socket.IO) + HTTP for runs |
+| Editor state | Local Yjs doc in the browser | Local doc on each client, merged via the server's Yjs doc |
+| Cursors / presence | None | Colored remote cursors, join and leave events |
+| Run output | Returned to the caller only | Returned to the caller and broadcast to the room (`outputUpdate`) |
+| Stdin, language, theme | Local | Synced to all members |
+| Server state | None | In-memory room (max 4 members, admin and member roles) |
+
 ## How It Works
 
 **Collaboration.** Each room has a Yjs document held on the server. Clients send Yjs updates and awareness (cursor) data over Socket.IO, and the server relays them to the other members. A user who joins receives the current document state, member list and room settings.
@@ -82,29 +202,29 @@ syncForge/
 
 ### Sandbox limits
 
-| Limit             | Value                                       |
-| ----------------- | ------------------------------------------- |
-| Network           | Disabled (`NetworkMode: none`)              |
-| Memory            | 256 MB (swap disabled)                      |
-| CPU               | 0.5 core                                    |
-| Processes         | 64                                          |
-| Open files        | 128                                         |
-| Root filesystem   | Read-only; `/tmp` is a 64 MB `noexec` tmpfs |
-| Capabilities      | All dropped; `no-new-privileges`            |
-| User              | `1000:1000` (non-root)                      |
-| Time limit        | 5 seconds                                   |
-| Output limit      | 1 MB (the container is killed if exceeded)  |
-| Code / stdin size | 10 KB / 5 KB                                |
-| API rate limit    | 5 execution requests per minute per IP      |
+| Limit | Value |
+| --- | --- |
+| Network | Disabled (`NetworkMode: none`) |
+| Memory | 256 MB (swap disabled) |
+| CPU | 0.5 core |
+| Processes | 64 |
+| Open files | 128 |
+| Root filesystem | Read-only; `/tmp` is a 64 MB `noexec` tmpfs |
+| Capabilities | All dropped; `no-new-privileges` |
+| User | `1000:1000` (non-root) |
+| Time limit | 5 seconds |
+| Output limit | 1 MB (the container is killed if exceeded) |
+| Code / stdin size | 10 KB / 5 KB |
+| API rate limit | 5 execution requests per minute per IP |
 
 ### Language runtimes
 
-| Language   | Docker image                    | Command                          |
-| ---------- | ------------------------------- | -------------------------------- |
-| JavaScript | `node:20-alpine`                | `node main.js`                   |
-| Python     | `python:3.12-alpine`            | `python main.py`                 |
-| C++        | `gcc:14`                        | `g++ main.cpp -o main && ./main` |
-| Java       | `eclipse-temurin:21-jdk-alpine` | `javac Main.java && java Main`   |
+| Language | Docker image | Command |
+| --- | --- | --- |
+| JavaScript | `node:20-alpine` | `node main.js` |
+| Python | `python:3.12-alpine` | `python main.py` |
+| C++ | `gcc:14` | `g++ main.cpp -o main && ./main` |
+| Java | `eclipse-temurin:21-jdk-alpine` | `javac Main.java && java Main` |
 
 Images are pulled automatically on server startup if they are not already present. To add a language, add an entry to `server/src/docker/languageConfig.js`, add the image to `ImageManager.images`, and add an option to the client's `LanguageSelector`.
 
@@ -141,13 +261,13 @@ MONGO_URI=mongodb://localhost:27017/syncforge
 # LOG_LEVEL=debug
 ```
 
-| Variable     | Description                                                                                           |
-| ------------ | ----------------------------------------------------------------------------------------------------- |
-| `PORT`       | API port (default `5000`)                                                                             |
-| `NODE_ENV`   | `development` or `production`. Production enables JSON logs and rotating log files in `server/logs/`. |
-| `CLIENT_URL` | Frontend origin, used for CORS, Socket.IO CORS and the CSP                                            |
-| `MONGO_URI`  | MongoDB connection string                                                                             |
-| `LOG_LEVEL`  | Optional Winston log level                                                                            |
+| Variable | Description |
+| --- | --- |
+| `PORT` | API port (default `5000`) |
+| `NODE_ENV` | `development` or `production`. Production enables JSON logs and rotating log files in `server/logs/`. |
+| `CLIENT_URL` | Frontend origin, used for CORS, Socket.IO CORS and the CSP |
+| `MONGO_URI` | MongoDB connection string |
+| `LOG_LEVEL` | Optional Winston log level |
 
 Start the server (the first start pulls the four language images, which can take a while):
 
@@ -187,19 +307,19 @@ Open <http://localhost:5173>.
 
 **Server** (`/server`)
 
-| Command       | Description        |
-| ------------- | ------------------ |
+| Command | Description |
+| --- | --- |
 | `npm run dev` | Start with nodemon |
-| `npm start`   | Start with Node    |
+| `npm start` | Start with Node |
 
 **Client** (`/client`)
 
-| Command           | Description                  |
-| ----------------- | ---------------------------- |
-| `npm run dev`     | Vite dev server              |
-| `npm run build`   | Production build to `dist/`  |
+| Command | Description |
+| --- | --- |
+| `npm run dev` | Vite dev server |
+| `npm run build` | Production build to `dist/` |
 | `npm run preview` | Preview the production build |
-| `npm run lint`    | Run ESLint                   |
+| `npm run lint` | Run ESLint |
 
 ## API
 
@@ -225,26 +345,26 @@ Response:
 }
 ```
 
-| `statusCode` | Meaning                                               |
-| ------------ | ----------------------------------------------------- |
-| `0`          | Success                                               |
-| `> 0`        | Program exited with an error (see `error` for stderr) |
-| `-1`         | Internal execution error                              |
-| `-2`         | Output limit exceeded                                 |
-| `-3`         | Time limit exceeded                                   |
+| `statusCode` | Meaning |
+| --- | --- |
+| `0` | Success |
+| `> 0` | Program exited with an error (see `error` for stderr) |
+| `-1` | Internal execution error |
+| `-2` | Output limit exceeded |
+| `-3` | Time limit exceeded |
 
 If `roomId` is provided, the result is also broadcast to everyone in that room.
 
 ## Socket Events
 
-| Event                     | Direction       | Purpose                                                         |
-| ------------------------- | --------------- | --------------------------------------------------------------- |
-| `joinRoom`                | client → server | Join a room with `{ roomId, userName, state, ydocStateVector }` |
-| `roomMembers`             | server → client | Member list, room state and Yjs state, sent to the joining user |
-| `userJoined` / `userLeft` | server → room   | Presence updates                                                |
-| `roomError`               | server → client | For example `ROOM_FULL`                                         |
-| `outputUpdate`            | server → room   | Broadcast execution results                                     |
-| `leaveRoom`               | client → server | Leave a room                                                    |
+| Event | Direction | Purpose |
+| --- | --- | --- |
+| `joinRoom` | client → server | Join a room with `{ roomId, userName, state, ydocStateVector }` |
+| `roomMembers` | server → client | Member list, room state and Yjs state, sent to the joining user |
+| `userJoined` / `userLeft` | server → room | Presence updates |
+| `roomError` | server → client | For example `ROOM_FULL` |
+| `outputUpdate` | server → room | Broadcast execution results |
+| `leaveRoom` | client → server | Leave a room |
 
 Cursor, Yjs, stdin and editor-setting (language and theme) sync use their own handlers in `server/src/sockets/`.
 

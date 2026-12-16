@@ -1,0 +1,23 @@
+flowchart LR
+  subgraph Clients["Clients (max 4 per room)"]
+    direction TB
+    A["Client A - admin<br/>Monaco + Yjs doc"]
+    B["Client B - member<br/>Monaco + Yjs doc"]
+    C["Client C / D<br/>Monaco + Yjs doc"]
+  end
+
+  subgraph Server["Node.js server"]
+    direction TB
+    IO["Socket.IO<br/>one channel per roomId<br/>join, yjs-update, cursorMove,<br/>sendInput, updateLanguage, leave"]
+    RM[("Room manager - in memory<br/>members, roles, colors<br/>server Yjs doc<br/>language, theme, stdin, output")]
+    API["REST execute pipeline<br/>rate limit, queue, runner"]
+    IO <--> RM
+    API -- "updateOutput" --> RM
+    API -- "outputUpdate" --> IO
+  end
+
+  Docker["Docker sandbox<br/>one container per run"]
+
+  Clients <== "WebSocket: edits, cursors,<br/>stdin, settings, presence" ==> IO
+  Clients -- "HTTP POST /execute + roomId" --> API
+  API --> Docker

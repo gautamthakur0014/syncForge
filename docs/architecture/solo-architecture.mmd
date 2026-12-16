@@ -1,0 +1,25 @@
+flowchart TB
+  subgraph Browser["Browser - single user (no room)"]
+    UI["React UI<br/>Toolbar, Console, StdIn"]
+    Monaco["Monaco Editor<br/>local Yjs doc"]
+  end
+
+  subgraph Server["Node.js + Express 5"]
+    RL["1. Rate limiter<br/>5 req/min per IP"]
+    Ctrl["2. Controller<br/>code max 10KB, stdin max 5KB"]
+    Queue["3. Execution queue<br/>3 concurrent runs"]
+    Svc["4. Execution service<br/>pick image + command"]
+    Runner["5. Code runner<br/>workspace, container, logs"]
+    RL --> Ctrl --> Queue --> Svc --> Runner
+  end
+
+  subgraph Docker["Docker host"]
+    Box["Sandbox container<br/>no network, 256MB, 0.5 CPU<br/>read-only rootfs, 5s timeout"]
+  end
+
+  Monaco --- UI
+  UI -- "POST /api/v1/execute (no roomId)" --> RL
+  Runner -- "create, start, wait, remove<br/>temp workspace mounted at /app" --> Box
+  Box -- "stdout / stderr (1MB cap)" --> Runner
+  Runner -. "result" .-> Ctrl
+  Ctrl -. "JSON response to caller only" .-> UI

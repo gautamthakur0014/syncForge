@@ -1,0 +1,34 @@
+sequenceDiagram
+  autonumber
+  participant A as Client A (admin)
+  participant S as Server (Socket.IO + Room manager)
+  participant B as Client B
+  participant D as Docker sandbox
+
+  A->>S: joinRoom {roomId, userName, state}
+  S-->>A: roomMembers {members, roomState, ydocState}
+  Note over S: first joiner becomes admin
+  B->>S: joinRoom {roomId, userName}
+  S-->>B: roomMembers {members, roomState, ydocState}
+  S-->>A: userJoined
+
+  loop Editing
+    A->>S: yjs-update (CRDT delta)
+    S->>S: apply to server Y.Doc
+    S-->>B: yjs-update
+    A->>S: cursorMove
+    S-->>B: cursorUpdate {name, color, position}
+  end
+
+  B->>S: sendInput / updateLanguage
+  S-->>A: receiveInput / updatedLanguage
+
+  A->>S: POST /api/v1/execute {roomId, language, code, input}
+  S->>D: run in sandbox (queued)
+  D-->>S: stdout, stderr, exit status
+  S-->>A: HTTP result
+  S-->>A: outputUpdate (room broadcast)
+  S-->>B: outputUpdate (room broadcast)
+
+  B->>S: leaveRoom / disconnect
+  S-->>A: userLeft
