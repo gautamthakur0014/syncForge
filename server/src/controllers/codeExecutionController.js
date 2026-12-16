@@ -6,7 +6,6 @@ const executionQueue = require("../execution/ExecutionQueue");
 const { updateOutput } = require("../managers/roomManager");
 const EVENTS = require("../constants/socketEvent");
 
-
 exports.executeCode = async (req, res) => {
   const MAX_CODE_SIZE = 10 * 1024; // 10 KB
   const MAX_INPUT_SIZE = 5 * 1024; // 5 KB
@@ -27,14 +26,14 @@ exports.executeCode = async (req, res) => {
   if (code.length > MAX_CODE_SIZE) {
     return res.status(400).json({
       success: false,
-      message: "Code exceeds 100 KB limit.",
+      message: "Code exceeds 10 KB limit.",
     });
   }
 
   if (input.length > MAX_INPUT_SIZE) {
     return res.status(400).json({
       success: false,
-      message: "Input exceeds 20 KB limit.",
+      message: "Input exceeds 5 KB limit.",
     });
   }
 
